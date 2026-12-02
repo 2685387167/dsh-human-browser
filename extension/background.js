@@ -34,6 +34,7 @@ const VERSION = chrome.runtime.getManifest().version
 const PROTOCOL = 1
 const SNAP_TTL = 5 * 60 * 1000
 const MAX_NODES = 260
+const FULL_ACCESS_KEY = 'hb-full-access'
 const GLOBAL_AUTHORIZATION_KEY = 'hb-global-authorization'
 const GLOBAL_SCRIPT_EXECUTION_KEY = 'hb-global-script-execution'
 const TAB_AUTHORIZATION_KEY = 'hb-tab-authorization'
@@ -44,13 +45,16 @@ const TAB_AUTHORIZATION_KEY = 'hb-tab-authorization'
 const attached = new Set()
 /** 当前浏览器会话内已授权的标签页及其来源。 */
 const grants = new Map()
+/** 仅在完全访问期间可用的临时授权，按标签页和来源复用。 */
+const fullAccessGrants = new Map()
 /** 每个标签页已加载的来源，用于保留初始决定和单页撤销。 */
 const seenOrigins = new Map()
+let fullAccess = false
 let globalAuthorization = false
 /** 已授权标签页执行脚本的默认状态，逐页设置优先。 */
 let globalScriptExecution = false
 let tabAuthorizationWrites = Promise.resolve()
-let globalSettingsWrites = Promise.resolve()
+let permissionChanges = Promise.resolve()
 /** 并发请求共用同一次 debugger attach。 */
 const attaching = new Map()
 /** 跨来源后重新接管前，等待旧来源的调试连接释放。 */
@@ -221,7 +225,7 @@ function httpOrigin(url) {
 /** 恢复会话授权。扩展刚启用时，将当时已打开的网页登记为已加载。 */
 async function loadAuthorization() {
   const [settings, session, tabs] = await Promise.all([
-    chrome.storage.local.get([GLOBAL_AUTHORIZATION_KEY, GLOBAL_SCRIPT_EXECUTION_KEY]),
+    chrome.storage.local.get([FULL_ACCESS_KEY, GLOBAL_AUTHORIZATION_KEY, GLOBAL_SCRIPT_EXECUTION_KEY]),
     chrome.storage.session.get(TAB_AUTHORIZATION_KEY),
     chrome.tabs.query({}),
   ])
@@ -240,6 +244,7 @@ async function loadAuthorization() {
     for (const tab of tabs) rememberOrigin(tab.id, httpOrigin(tab.url))
     await saveTabAuthorization()
   }
+  fullAccess = settings[FULL_ACCESS_KEY] === true
   globalAuthorization = settings[GLOBAL_AUTHORIZATION_KEY] === true
   globalScriptExecution = settings[GLOBAL_SCRIPT_EXECUTION_KEY] === true
 }
@@ -280,20 +285,21 @@ function applyDefaultAuthorization(tabId, url) {
   void saveTabAuthorization().catch(() => {})
 }
 
-/** 按顺序保存弹窗修改的全局设置，成功后应用新的默认值。 */
-function setGlobalSetting(key, enabled) {
-  const save = globalSettingsWrites.then(async () => {
-    await chrome.storage.local.set({ [key]: enabled })
-    if (key === GLOBAL_AUTHORIZATION_KEY) globalAuthorization = enabled
-    else globalScriptExecution = enabled
-  })
-  globalSettingsWrites = save.catch(() => {})
-  return save
+/** 保存开关后应用权限。关闭时取消旧请求并释放只靠完全访问接管的网页。 */
+async function setFullAccess(enabled) {
+  if (fullAccess === enabled) return
+  await chrome.storage.local.set({ [FULL_ACCESS_KEY]: enabled })
+  fullAccess = enabled
+  if (!enabled) {
+    const message = '完全访问已关闭，请重新确认目标权限'
+    abortOperations(message, (op) => op.tabId != null)
+    await Promise.allSettled([...fullAccessGrants.keys()].map((id) => releaseTab(id, message)))
+  }
 }
 
-/** 调用方须先核对页面授权，逐页脚本决定优先于全局默认。 */
+/** 确认网页已授权后，按完全访问、逐页决定、全局默认的顺序确定脚本权限。 */
 function canEvaluate(grant) {
-  return grant.eval ?? globalScriptExecution
+  return fullAccess || (grant.eval ?? globalScriptExecution)
 }
 
 /** 手动允许只适用于当前文档。覆盖全局默认的禁用保留到该标签页撤权。 */
@@ -306,21 +312,31 @@ async function setTabScriptExecution(grant, enabled) {
 }
 
 /** 提交和待提交的页面必须与授权来源相同。 */
-function grantMatchesTab(grant, tab) {
-  return !!grant && grant.origin === httpOrigin(tab?.url) &&
-    (!tab.pendingUrl || grant.origin === httpOrigin(tab.pendingUrl))
+function tabOrigin(tab) {
+  const origin = httpOrigin(tab?.url)
+  return origin && (!tab.pendingUrl || origin === httpOrigin(tab.pendingUrl)) ? origin : null
+}
+
+/** 已经记录的来源先等待导航处理。完全访问可为其余网页按需创建临时授权。 */
+function effectiveGrant(tab) {
+  const origin = tabOrigin(tab)
+  if (!origin || tab.id == null) return null
+  const previous = grants.get(tab.id) ?? fullAccessGrants.get(tab.id)
+  if (previous) return previous.origin === origin ? previous : null
+  if (!fullAccess) return null
+  const grant = { origin }
+  fullAccessGrants.set(tab.id, grant)
+  return grant
 }
 
 /** 在调用时核对实时 URL，避免导航事件尚未到达时沿用旧授权。 */
 async function authorizedTab(tabId) {
   const id = Number(tabId)
-  const grant = grants.get(id)
-  if (!grant) throw new Error(`请在扩展弹窗授权标签页 ${id}`)
   const tab = await chrome.tabs.get(id)
-  if (grants.get(id) !== grant || !grantMatchesTab(grant, tab)) {
-    throw new Error('页面已变化，请在扩展弹窗重新授权')
-  }
-  return { tab, grant }
+  const grant = effectiveGrant(tab)
+  if (grant) return { tab, grant }
+  if (fullAccess || grants.has(id)) throw new Error('页面已变化或不可访问，请重新确认目标')
+  throw new Error(`请在扩展弹窗授权标签页 ${id}`)
 }
 
 /** attach 的归属只由本扩展实际建立的连接确认。 */
@@ -353,7 +369,7 @@ async function attachTab(id, grant) {
     }
     throw new Error(`无法接管标签页 ${id}：${m}`)
   }
-  if (grants.get(id) !== grant) {
+  if (grants.get(id) !== grant && (!fullAccess || fullAccessGrants.get(id) !== grant)) {
     await chrome.debugger.detach({ tabId: id }).catch(() => {})
     throw new Error('标签页授权已撤销')
   }
@@ -366,24 +382,29 @@ function dropAttached(tabId) {
   mouseAt.delete(Number(tabId))
 }
 
-/** 撤销接管并取消该页的排队请求与正在执行的操作。 */
-async function revokeTab(tabId, message) {
-  grants.delete(tabId)
+/** 清除临时授权和快照，释放调试器并取消该页尚未完成的操作。 */
+function releaseTab(tabId, message) {
+  fullAccessGrants.delete(tabId)
   abortOperations(message, (op) => op.tabId === tabId)
   const wasAttached = attached.has(tabId)
   dropAttached(tabId)
-  let detach
-  if (wasAttached) {
-    detach = chrome.debugger.detach({ tabId }).finally(() => detaching.delete(tabId))
-    detaching.set(tabId, detach)
-  }
-  await Promise.all([detach, saveTabAuthorization()])
+  if (!wasAttached) return detaching.get(tabId)
+  const detach = chrome.debugger.detach({ tabId }).finally(() => detaching.delete(tabId))
+  detaching.set(tabId, detach)
+  return detach
+}
+
+/** 同时撤销普通授权，避免关闭完全访问后恢复已经撤销的网页。 */
+async function revokeTab(tabId, message) {
+  grants.delete(tabId)
+  await Promise.all([releaseTab(tabId, message), saveTabAuthorization()])
 }
 
 /** 标签页关闭后清理授权及已加载来源。 */
 function forgetTab(tabId) {
   const seen = seenOrigins.delete(tabId)
   grants.delete(tabId)
+  fullAccessGrants.delete(tabId)
   dropAttached(tabId)
   abortOperations('标签页已关闭', (op) => op.tabId === tabId && op.method !== 'close')
   if (seen) void saveTabAuthorization().catch(() => {})
@@ -425,7 +446,7 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
 
 /** 保留原有的导航撤销逻辑，再为尚未加载过的来源应用默认授权。 */
 function updateTabAuthorization(tabId, change, tab) {
-  const grant = grants.get(tabId)
+  const grant = grants.get(tabId) ?? fullAccessGrants.get(tabId)
   const committedUrl = change.url ?? (change.status === 'complete' ? tab?.url : undefined)
   if (committedUrl && grant && httpOrigin(committedUrl) !== grant.origin) {
     void revokeTab(tabId, '页面已离开授权来源').catch(() => {})
@@ -446,7 +467,8 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
 })
 chrome.debugger.onDetach.addListener((source) => {
   if (attached.has(source?.tabId)) {
-    grants.delete(source.tabId)
+    if (!fullAccess) grants.delete(source.tabId)
+    fullAccessGrants.delete(source.tabId)
     dropAttached(source.tabId)
     abortOperations('Chrome 调试会话已断开', (op) => op.tabId === source.tabId && op.method !== 'close')
     void saveTabAuthorization().catch(() => {})
@@ -725,7 +747,7 @@ async function dispatchKey(tabId, key, modifiers, op) {
   try {
     if (key === 'Enter') await input(tabId, 'Input.dispatchKeyEvent', { type: 'char', text: '\r', ...common }, op)
   } finally {
-    if (grants.has(tabId) && attached.has(tabId)) await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...common })
+    if (attached.has(tabId)) await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...common })
   }
 }
 
@@ -808,12 +830,13 @@ const METHODS = {
     return {
       version: VERSION,
       protocol: PROTOCOL,
+      fullAccess,
       globalAuthorization,
       globalScriptExecution,
       supportsWindowOpen: true,
       incognitoAllowed: await incognitoAllowed(),
       attached: [...attached],
-      authorized: [...grants.keys()],
+      authorized: fullAccess ? tabs.filter(effectiveGrant).map((tab) => tab.id) : [...grants.keys()],
       tabCount: tabs.length,
       snaps: [...snaps.entries()].map(([tabId, s]) => ({ tabId, count: s.count, ageMs: Date.now() - s.at })),
     }
@@ -828,8 +851,7 @@ const METHODS = {
     return list
       .filter((t) => t.id != null)
       .map((t) => {
-        const grant = grants.get(t.id)
-        const authorized = grantMatchesTab(grant, t)
+        const authorized = Boolean(effectiveGrant(t))
         return {
           id: t.id,
           title: details && authorized ? (t.title || '').slice(0, 90) : '',
@@ -854,7 +876,8 @@ const METHODS = {
   async open({ url, background }) {
     if (!httpOrigin(url)) throw new Error('只允许打开 HTTP 或 HTTPS 网址')
     const tab = await chrome.tabs.create({ url, active: !background })
-    return { tabId: tab?.id ?? null, windowId: tab?.windowId, incognito: tab?.incognito === true, url, globalAuthorization }
+    return { tabId: tab?.id ?? null, windowId: tab?.windowId, incognito: tab?.incognito === true, url,
+      fullAccess, globalAuthorization: fullAccess || globalAuthorization }
   },
 
   /** 先选定并校验窗口，再向已核验的标签页发送目标网址。 */
@@ -894,7 +917,8 @@ const METHODS = {
     op.check()
     if (url !== undefined) await chrome.tabs.update(tab.id, { url })
     if (reused && !background) await chrome.windows.update(window.id, { focused: true })
-    return { tabId: tab.id, windowId: window.id, incognito: window.incognito, url, reused, globalAuthorization }
+    return { tabId: tab.id, windowId: window.id, incognito: window.incognito, url, reused,
+      fullAccess, globalAuthorization: fullAccess || globalAuthorization }
   },
 
   async close({ tabId }) {
@@ -1190,8 +1214,10 @@ const METHODS = {
 
   async detach({ tabId }) {
     const id = Number(tabId)
-    await revokeTab(id, '标签页授权已撤销')
-    return { tabId: id, detached: true }
+    const complete = fullAccess
+    if (complete) await releaseTab(id, '已释放当前标签页的接管')
+    else await revokeTab(id, '标签页授权已撤销')
+    return { tabId: id, detached: true, fullAccess: complete }
   },
 }
 
@@ -1254,7 +1280,7 @@ async function handleRequest(msg, nativePort) {
   }
 }
 
-/** 授权只从插件弹窗进入。再次核对用户看到的标签页与来源。 */
+/** 查询弹窗状态和连接，权限变更按用户操作顺序执行。 */
 async function popupRequest(msg) {
   await authorizationReady
   if (msg.type === 'hb-reconnect') {
@@ -1265,25 +1291,40 @@ async function popupRequest(msg) {
     connectHost()
     return { ok: true }
   }
+  if (msg.type === 'hb-status') {
+    const [current] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+    const grant = effectiveGrant(current)
+    return {
+      connected: hostReady, lastError, version: VERSION,
+      tabId: current?.id, origin: httpOrigin(current?.url), authorized: Boolean(grant), eval: Boolean(grant && canEvaluate(grant)),
+      fullAccess, globalAuthorization, globalScriptExecution,
+    }
+  }
+  const change = permissionChanges.then(() => updatePopupPermissions(msg))
+  permissionChanges = change.catch(() => {})
+  return change
+}
+
+/** 完全访问接管权限时拒绝其他权限变更；逐页操作仍要核对弹窗所见的来源。 */
+async function updatePopupPermissions(msg) {
+  if (msg.type === FULL_ACCESS_KEY) {
+    if (typeof msg.enabled !== 'boolean') throw new Error('完全访问状态无效')
+    await setFullAccess(msg.enabled)
+    return { ok: true }
+  }
+  if (fullAccess) throw new Error('完全访问已开启，关闭后可编辑其他权限')
   if (msg.type === GLOBAL_AUTHORIZATION_KEY || msg.type === GLOBAL_SCRIPT_EXECUTION_KEY) {
     if (typeof msg.enabled !== 'boolean') throw new Error('全局设置状态无效')
-    await setGlobalSetting(msg.type, msg.enabled)
+    await chrome.storage.local.set({ [msg.type]: msg.enabled })
+    if (msg.type === GLOBAL_AUTHORIZATION_KEY) globalAuthorization = msg.enabled
+    else globalScriptExecution = msg.enabled
     return { ok: true }
   }
 
   const [current] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
-  const origin = httpOrigin(current?.url)
+  const origin = tabOrigin(current)
   const grant = grants.get(current?.id)
-  if (msg.type === 'hb-status') {
-    const authorized = grantMatchesTab(grant, current)
-    return {
-      connected: hostReady, attached: [...attached], authorizedCount: grants.size, lastError, version: VERSION,
-      tabId: current?.id, origin, authorized, eval: authorized && canEvaluate(grant),
-      globalAuthorization, globalScriptExecution,
-    }
-  }
-  if (!origin || current.id !== msg.tabId || origin !== msg.origin ||
-      (current.pendingUrl && httpOrigin(current.pendingUrl) !== origin)) {
+  if (!origin || current.id !== msg.tabId || origin !== msg.origin) {
     throw new Error('当前标签页已变化，请重新打开弹窗')
   }
   if (msg.type === 'hb-grant') {
@@ -1304,7 +1345,7 @@ async function popupRequest(msg) {
 }
 
 /** 仅扩展弹窗可查询或修改用户权限。 */
-const popupActions = ['hb-status', 'hb-reconnect', GLOBAL_AUTHORIZATION_KEY, GLOBAL_SCRIPT_EXECUTION_KEY,
+const popupActions = ['hb-status', 'hb-reconnect', FULL_ACCESS_KEY, GLOBAL_AUTHORIZATION_KEY, GLOBAL_SCRIPT_EXECUTION_KEY,
   'hb-grant', 'hb-revoke', 'hb-eval']
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (sender.url !== chrome.runtime.getURL('popup.html') ||

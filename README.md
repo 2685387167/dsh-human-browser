@@ -56,14 +56,14 @@
 | `browser_screenshot` | 截图，直接给模型看 |
 | `browser_eval` | 页面 JS（需要网页授权和脚本执行权限） |
 | `browser_stealth` | 反检测自检，报四层信号实测值 |
-| `browser_detach` | 释放接管并撤销授权 |
+| `browser_detach` | 释放接管并撤销普通授权，完全访问由扩展弹窗管理 |
 | `browser_cleanup` | 显式清理 native host，返回实际处理结果 |
 
 15 个工具的 schema 合计约 7500 字节（≈1900 tokens），是每次请求都要付的固定成本。
 
 启用插件后，需要在 Chrome 中打开网页、点击、输入或截图时，DSH 默认优先使用 `browser_*`。连接状态不明时会检查连接，遇到断线、未授权或能力限制时会说明情况。只查询公开资料时仍可直接使用网页搜索或抓取。
 
-需要操作现有网页时，用 `browser_tabs list` 找到目标，再用 `browser_tabs bind` 绑定其标签页 ID。用 `browser_tabs open` 打开页面时会自动绑定本聊天。默认使用已绑定的窗口和标签页。切换焦点、打开另一个 Chrome 窗口都不会改变绑定。原目标关闭、移到另一窗口或浏览器重连后，可用 `list` 加 `all: true` 重新选择并绑定。
+需要操作现有网页时，用 `browser_tabs list` 找到目标，再用 `browser_tabs bind` 绑定其标签页 ID。用 `browser_tabs open` 打开页面时会自动绑定本聊天。默认使用已绑定的窗口和标签页。切换焦点、打开另一个 Chrome 窗口都不会改变绑定。原目标关闭、移到另一窗口或浏览器重连后，`browser_status` 会提示重新绑定。用 `list` 加 `all: true` 列出候选页，再用 `bind` 确认新目标。
 
 用 `browser_tabs open` 的 `window: "new"` 新建普通窗口。无痕访问用 `window: "incognito"`，会先在现有无痕窗口里开新标签页，没有可用窗口时创建。明确要求新建无痕窗口时用 `window: "newIncognito"`。无痕访问要求在 `chrome://extensions` 的扩展详情中开启「在无痕模式下启用」，开页后沿用现有网页授权和脚本执行权限。
 
@@ -79,10 +79,10 @@ dsh plugin --profile desktop add github:2685387167/dsh-human-browser
 
 装好后重启 DSH。插件会在加载时自动注册 native messaging host（写 HKCU 注册表，不需要管理员）。
 
-如需固定安装 DSH 插件 0.1.6，使用下面的命令。配套的 Chrome 扩展资产见 [Chrome 扩展 0.1.5](https://github.com/2685387167/dsh-human-browser/releases/tag/extension-v0.1.5)。
+如需固定安装 DSH 插件 0.1.7，使用下面的命令。配套的 Chrome 扩展资产见 [Chrome 扩展 0.1.6](https://github.com/2685387167/dsh-human-browser/releases/tag/extension-v0.1.6)。
 
 ```powershell
-dsh plugin --profile desktop add 'github:2685387167/dsh-human-browser#plugin-v0.1.6'
+dsh plugin --profile desktop add 'github:2685387167/dsh-human-browser#plugin-v0.1.7'
 ```
 
 从旧版升级后，重启 DSH 会同步更新本机 native host。若 `browser_status` 显示宿主注册失败，可以在插件目录运行 `node scripts/install.mjs --check` 检查注册，或运行 `node scripts/install.mjs` 手动修复。
@@ -101,6 +101,8 @@ DSH 插件版本和 Chrome 扩展版本独立维护。每个 DSH 插件通过随
 更新弹窗中的「取消」只关闭本次 DSH 启动的提示，重启后可再次提示。左下角的「忽略本次更新」会记住本次适配版本，之后按新适配版本重新判断。
 
 ### 3. 授权
+
+扩展弹窗顶部的「完全访问」默认关闭。开启后，DSH 可以直接读取、操作 Chrome 允许接管的 HTTP(S) 网页并运行脚本，已打开的网页立即生效。弹窗会锁定全局和逐页权限设置，关闭完全访问后恢复原有规则。扩展会记住此开关，无痕窗口仍使用 Chrome 的无痕设置。
 
 在浏览器扩展弹窗中管理授权。「全局授权」默认关闭，可逐页点「授权当前标签页」。也可以打开「全局授权」，让标签页首次加载某个 HTTP(S) 来源时自动授权。开关只决定新页面的初始状态，已经加载的网页保留当前授权状态。
 

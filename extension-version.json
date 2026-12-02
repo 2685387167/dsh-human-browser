@@ -1,9 +1,9 @@
 {
   "extensionId": "chmijdopmnaaobpmpcibbegndonlgmic",
-  "extensionVersion": "0.1.5",
-  "extensionTag": "extension-v0.1.5",
+  "extensionVersion": "0.1.6",
+  "extensionTag": "extension-v0.1.6",
   "protocol": 1,
   "repository": "2685387167/dsh-human-browser",
-  "releaseNotes": "· 支持新建普通窗口和无痕窗口。无痕访问优先在现有无痕窗口中打开新标签页。\n· 校验窗口类型后才加载目标网址。无痕访问使用 Chrome 现有的无痕权限。\n· 窗口或标签页变化时校验操作目标，网页授权和脚本执行权限沿用现有规则。",
-  "sha256": "d07de5e7d420f021b0f3ab90e1591b1a03e8ca67dcc12e90ac1f29e37d9108f8"
+  "releaseNotes": "· 新增「完全访问」，让 DSH 直接操作受支持的网页和执行脚本。开启后锁定其他权限设置，关闭后恢复。\n· 移除弹窗里的已授权标签页数量。",
+  "sha256": "878bc790e11aae5d3a1539b889a4d7154f7e53c255a3fe59a579e5a9a40baecd"
 }

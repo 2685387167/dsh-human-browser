@@ -29,6 +29,8 @@ import { findExtensionInstallations } from './lib/chrome-profile.js'
 import { ensureNativeHost } from './scripts/install.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
+/** DSH 插件的版本独立于 Chrome 扩展，用于核对当前加载的工具代码。 */
+const PLUGIN_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version
 
 // ── 工具定义外壳（等价 dsh-tools 的 defineTool）────────────────────────────────
 
@@ -259,16 +261,56 @@ function captureBrowser() {
 function boundTarget(browser, exec) {
   const target = lifecycle?.targets.get(callingSessionId(exec))
   if (target && target.peer !== browser.peer) throw new Error('绑定的浏览器已重连，请重新绑定目标')
+  if (target?.invalid) throw new Error(REBIND_TARGET)
   return target
 }
 
+const REBIND_TARGET = '绑定已失效，请用 browser_tabs list（all=true）找到目标，再用 browser_tabs bind 重新绑定'
+const TAB_NOT_FOUND = '找不到指定标签页，请重新绑定目标'
+
+/** Chrome 会在目标于两次调用之间关闭时返回原始错误。 */
+function missingBrowserTarget(error) {
+  return /\bNo (?:tab|window) with id\b/i.test(error.message)
+}
+
 /** 查询目标身份；旧扩展也可从列表按精确 ID 匹配。 */
-async function findTabTarget(browser, tabId) {
+async function findTabTarget(browser, tabId, { allowMissing = false } = {}) {
   if (!Number.isInteger(tabId) || tabId < 0) throw new Error('tab 必须是有效的标签页 ID')
-  const tabs = await browser.request('tabs', { all: true, tabId, details: false }, 8000)
+  const tabs = await browser.request('tabs', { all: true, tabId, details: false }, 8000).catch((error) => {
+    if (missingBrowserTarget(error)) return []
+    throw error
+  })
   const target = tabs.find((tab) => tab.id === tabId)
-  if (!Number.isInteger(target?.windowId)) throw new Error('找不到指定标签页，请重新绑定目标')
-  return target
+  if (Number.isInteger(target?.windowId)) return target
+  if (!allowMissing) throw new Error(TAB_NOT_FOUND)
+}
+
+/** 只将本次核对针对的绑定标记为失效，保留执行期间用户作出的新选择。 */
+function invalidateBinding(exec, binding) {
+  const sessionId = callingSessionId(exec)
+  if (binding && lifecycle?.targets.get(sessionId) === binding) {
+    lifecycle.targets.set(sessionId, { peer: binding.peer, invalid: true })
+  }
+}
+
+/** 标签页必须仍属于原窗口与无痕上下文。 */
+function matchesBoundWindow(binding, target) {
+  return target?.windowId === binding.windowId &&
+    (typeof binding.incognito !== 'boolean' || target.incognito === binding.incognito)
+}
+
+/** 查询实时绑定，保留已失效记录以要求明确换绑。 */
+async function verifyBinding(browser, exec) {
+  const binding = boundTarget(browser, exec)
+  if (!binding) return undefined
+  const target = await findTabTarget(browser, binding.id, { allowMissing: true })
+  browser.check()
+  if (boundTarget(browser, exec) !== binding) throw new Error('聊天的绑定已变化，请重新确认目标')
+  if (!matchesBoundWindow(binding, target)) {
+    invalidateBinding(exec, binding)
+    throw new Error(REBIND_TARGET)
+  }
+  return { binding, target }
 }
 
 /** 只在所属聊天内保存明确选择的目标，开窗与激活可显式换绑。 */
@@ -283,26 +325,38 @@ function rememberTarget(browser, exec, target) {
 /** 默认页签固定。指定同窗口的其他页签时，本次请求使用该页签。 */
 async function resolveTarget(explicit, exec) {
   const browser = captureBrowser()
-  const initial = boundTarget(browser, exec)
-  const tabId = explicit ?? initial?.id
+  const verified = await verifyBinding(browser, exec)
+  const tabId = explicit ?? verified?.binding.id
   if (tabId == null) throw new Error('请先用 browser_tabs 绑定目标，或显式提供 tab')
-  const target = await findTabTarget(browser, tabId)
+  const target = tabId === verified?.binding.id ? verified.target : await findTabTarget(browser, tabId)
   browser.check()
   const bound = boundTarget(browser, exec)
-  if (initial && bound !== initial) throw new Error('聊天的绑定已变化，请重新确认目标')
-  if (bound && (target.windowId !== bound.windowId ||
-      (typeof bound.incognito === 'boolean' && target.incognito !== bound.incognito))) {
+  if (bound !== verified?.binding) throw new Error('聊天的绑定已变化，请重新确认目标')
+  if (bound && !matchesBoundWindow(bound, target)) {
     throw new Error('目标不在已绑定的窗口，请先用 browser_tabs bind 重新绑定')
   }
   if (!bound) rememberTarget(browser, exec, target)
   const selected = boundTarget(browser, exec)
   return {
     tabId,
-    request(method, params, timeout) {
+    async request(method, params, timeout) {
       if (boundTarget(browser, exec) !== selected) throw new Error('聊天的绑定已变化，请重新确认目标')
-      return browser.request(method, {
-        ...params, tabId, targetWindowId: target.windowId, targetIncognito: target.incognito,
-      }, timeout)
+      let result
+      try {
+        result = await browser.request(method, {
+          ...params, tabId, targetWindowId: target.windowId, targetIncognito: target.incognito,
+        }, timeout)
+      } catch (error) {
+        const missing = missingBrowserTarget(error)
+        if (selected?.id === tabId && (missing || /标签页所在窗口已变化/.test(error.message))) {
+          invalidateBinding(exec, selected)
+          throw new Error(REBIND_TARGET)
+        }
+        if (missing) throw new Error(TAB_NOT_FOUND)
+        throw error
+      }
+      if (method === 'close' && selected?.id === tabId) invalidateBinding(exec, selected)
+      return result
     },
   }
 }
@@ -375,7 +429,7 @@ export const TOOLS = [
         log(`status: boot 失败 ${e?.message}`)
       }
       const lines = []
-      lines.push(`插件：${b ? '已就绪' : '未就绪'}`)
+      lines.push(`插件：${b ? '已就绪' : '未就绪'}（${PLUGIN_VERSION}）`)
       lines.push(`浏览器：${b?.connected ? '已连接' : '未连接'}${b?.lastError ? `（${b.lastError}）` : ''}`)
       if (!b?.connected && lifecycle?.nativeHostError) {
         lines.push(`本机宿主注册失败：${lifecycle.nativeHostError}`)
@@ -392,20 +446,22 @@ export const TOOLS = [
         lines.push(`扩展版本：${s.version}`)
         lines.push(`窗口操作：${s.supportsWindowOpen ? '可用' : '需更新扩展'}`)
         if (typeof s.incognitoAllowed === 'boolean') lines.push(`Chrome 无痕权限：${s.incognitoAllowed ? '已允许' : '未允许'}`)
-        if (typeof s.globalAuthorization === 'boolean') {
-          lines.push(`全局授权：${s.globalAuthorization ? '开启' : '关闭'}`)
-        }
-        if (typeof s.globalScriptExecution === 'boolean') {
-          lines.push(`全局脚本执行权限：${s.globalScriptExecution ? '开启' : '关闭'}`)
+        if (typeof s.fullAccess === 'boolean') lines.push(`完全访问：${s.fullAccess ? '开启' : '关闭'}`)
+        if (!s.fullAccess) {
+          if (typeof s.globalAuthorization === 'boolean') lines.push(`全局授权：${s.globalAuthorization ? '开启' : '关闭'}`)
+          if (typeof s.globalScriptExecution === 'boolean') lines.push(`全局脚本执行权限：${s.globalScriptExecution ? '开启' : '关闭'}`)
         }
         lines.push(`已授权标签页：${s.authorized?.join(', ') || '无'}`)
         lines.push(`已 attach 的标签页：${s.attached.length ? s.attached.join(', ') : '无'}`)
         if (s.snaps.length) {
           lines.push(`快照：${s.snaps.map((x) => `tab ${x.tabId}（${x.count} 个元素，${Math.round(x.ageMs / 1000)}s 前）`).join('；')}`)
         }
-        const bound = lifecycle?.targets.get(callingSessionId(exec))
-        if (bound?.peer === browser.peer) lines.push(`绑定目标：窗口 ${bound.windowId}，标签页 ${bound.id}`)
-        else if (bound) lines.push('已绑定的浏览器连接发生变化，请重新绑定')
+        try {
+          const verified = await verifyBinding(browser, exec)
+          if (verified) lines.push(`绑定目标：窗口 ${verified.target.windowId}，标签页 ${verified.target.id}`)
+        } catch (error) {
+          lines.push(`绑定目标：${error.message}`)
+        }
       } else {
         lines.push('')
         lines.push('连不上时按这个顺序查：')
@@ -445,7 +501,7 @@ export const TOOLS = [
     async execute(args, exec) {
       const browser = captureBrowser()
       if (args.action === 'list') {
-        const bound = args.all ? null : boundTarget(browser, exec)
+        const bound = args.all ? null : (await verifyBinding(browser, exec))?.binding
         const tabs = (await browser.request('tabs', { all: Boolean(args.all || bound), windowId: bound?.windowId }, 8000))
           .filter((tab) => !bound || tab.windowId === bound.windowId)
         if (!tabs.length) return { text: '（这个窗口没有标签页）' }
@@ -459,7 +515,7 @@ export const TOOLS = [
         const mode = args.window ?? 'current'
         if (!['current', 'new', 'incognito', 'newIncognito'].includes(mode)) throw new Error('不支持此开窗方式')
         if (mode === 'current' && !args.url) throw new Error('在当前窗口开页需要 url')
-        const bound = mode === 'current' ? boundTarget(browser, exec) : null
+        const bound = mode === 'current' ? (await verifyBinding(browser, exec))?.binding : null
         const openArgs = { url: args.url, background: !!args.background }
         let r
         if (mode === 'current' && !bound) {
@@ -469,6 +525,10 @@ export const TOOLS = [
             r = await browser.request('openWindow', { ...openArgs, mode, windowId: bound?.windowId, incognito: bound?.incognito }, 30000)
           } catch (error) {
             if (/未知方法.*openWindow/.test(error.message)) throw new Error('当前 Chrome 扩展不支持指定窗口开页，请更新扩展')
+            if (bound && missingBrowserTarget(error)) {
+              invalidateBinding(exec, bound)
+              throw new Error(REBIND_TARGET)
+            }
             throw error
           }
         }
@@ -478,9 +538,9 @@ export const TOOLS = [
         if (!Number.isInteger(target.id)) throw new Error('Chrome 未返回有效的标签页 ID')
         rememberTarget(browser, exec, target)
 
-        const grantHint = r.globalAuthorization
-          ? '全局授权已开启。页面加载后可用 browser_tabs 查看授权状态。'
-          : '请在 Chrome 扩展弹窗授权此页后继续。'
+        let grantHint = '请在 Chrome 扩展弹窗授权此页后继续。'
+        if (r.fullAccess) grantHint = '完全访问已开启。页面加载后可以操作网页和执行脚本。'
+        else if (r.globalAuthorization) grantHint = '全局授权已开启。页面加载后可用 browser_tabs 查看授权状态。'
         const windowHint = r.reused === false ? '已新建' : '已在'
         return { text: `${windowHint}窗口 ${target.windowId}${target.incognito ? '（无痕）' : ''}打开标签页 ${target.id}${r.url ? `，${r.url}` : ''}。${grantHint}` }
       }
@@ -488,8 +548,6 @@ export const TOOLS = [
         if (args.tab == null) throw new Error('close 需要 tab')
         const target = await resolveTarget(args.tab, exec)
         await target.request('close', {}, 10000)
-
-
         return { text: `已关闭标签页 ${args.tab}` }
       }
       if (args.action === 'activate' || args.action === 'bind') {
@@ -916,7 +974,7 @@ export const TOOLS = [
 
   defineTool({
     name: 'browser_detach',
-    description: '释放某个标签页的接管并撤销授权。快照也会一起失效。',
+    description: '释放标签页接管并使快照失效。普通授权会撤销，完全访问由扩展弹窗管理。',
     parameters: {
       tab: { type: 'integer', description: '标签页 id' },
       all: { type: 'boolean', description: '放掉全部' },
@@ -930,12 +988,15 @@ export const TOOLS = [
         const results = await Promise.allSettled(ids.map((tabId) => b.request('detach', { tabId }, 8000)))
         const failed = ids.filter((_, index) => results[index].status === 'rejected')
         if (failed.length) throw new Error(`这些标签页释放未确认：${failed.join(', ')}`)
+        if (s.fullAccess || results.some((item) => item.value?.fullAccess)) {
+          return { text: `已释放 ${ids.length} 个标签页的接管。完全访问由扩展弹窗管理。` }
+        }
         return { text: `已释放并撤销 ${ids.length} 个标签页的授权` }
       }
       const b = await resolveTarget(args.tab, exec)
-      await b.request('detach', {}, 8000)
-
-      return { text: `已释放标签页 ${b.tabId}` }
+      const result = await b.request('detach', {}, 8000)
+      const hint = result?.fullAccess ? '。完全访问由扩展弹窗管理。' : ''
+      return { text: `已释放标签页 ${b.tabId}${hint}` }
     },
   }),
 ]
@@ -951,7 +1012,7 @@ const BROWSER_ROUTING_SECTION = {
   order: 800,
   text: [
     '用户要求打开网页、点击、输入、截图或操作已有浏览器会话时，优先使用可用的 dsh-human-browser browser_* 工具。连接状态不明时用 browser_status 确认；操作已有网页时用 browser_tabs list 找到目标，再用 bind 绑定明确的 tab。',
-    '网页未授权时请用户在扩展弹窗授权。插件断线或缺少所需能力时说明限制，等待用户决定。用户明确要求独立浏览器或同意替代方式时，才通过 shell 或其他浏览器自动化工具另开实例。',
+    '扩展开启完全访问时，可直接操作受支持的网页并执行脚本。关闭时，网页未授权请用户在扩展弹窗授权。插件断线或缺少所需能力时说明限制，等待用户决定。用户明确要求独立浏览器或同意替代方式时，才通过 shell 或其他浏览器自动化工具另开实例。',
     '用 browser_tabs open 打开网页。window=new 创建普通新窗口，incognito 优先复用可用的无痕窗口、没有时创建，newIncognito 强制新建无痕窗口。无痕请求必须保持在已核验的无痕窗口；权限关闭时提示用户在 Chrome 扩展详情启用无痕模式。',
     '开页后自动绑定本聊天。省略 tab 使用已绑定标签页，焦点切换不更改绑定；关闭、移走或重连使目标失效时，通过 browser_tabs list 的 all=true 明确选择并重新 bind。页面读取和操作仍按原有授权规则。',
     '只查询公开资料、无需操作浏览器时，可以直接使用 web_search 或 web_fetch。',
@@ -983,7 +1044,7 @@ export function apply(ctx) {
   }
   lifecycle = owner
   pluginCtx = ctx
-  log('浏览器插件开始加载')
+  log(`浏览器插件开始加载，DSH 插件 ${PLUGIN_VERSION}`)
   owner.dispose = () => {
     clearInterval(owner.retry)
     if (lifecycle === owner) {

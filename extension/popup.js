@@ -6,10 +6,10 @@ let busy = false
 /** 较早的轮询结果不得覆盖点击操作完成后的状态。 */
 let refreshSequence = 0
 
-/** 读取后台确认的默认权限。后台不可用或正在更新时禁用开关。 */
-function paintSwitch(id, setting) {
+/** 显示后台确认的开关状态。完全访问接管时锁定其他开关。 */
+function paintSwitch(id, setting, locked = false) {
   const enabled = setting === true
-  $(id).disabled = busy || typeof setting !== 'boolean'
+  $(id).disabled = busy || locked || typeof setting !== 'boolean'
   $(id).setAttribute('aria-checked', String(enabled))
   $(`${id}-state`).textContent = enabled ? '开启' : '关闭'
 }
@@ -17,18 +17,19 @@ function paintSwitch(id, setting) {
 /** 根据后台确认的状态更新全局及当前页面权限。 */
 function paint(status) {
   state = status
+  const fullAccess = status?.fullAccess === true
   const connected = status?.connected === true
   const dot = $('conn').querySelector('.dot')
   dot.className = `dot ${connected ? 'on' : 'off'}`
   $('conn').replaceChildren(dot, connected ? '已连接' : '未连接')
-  $('tabs').textContent = String(status?.authorizedCount || 0)
   $('ver').textContent = status?.version || '—'
   $('origin').textContent = status?.origin || '当前页面不可授权'
-  paintSwitch('global-access', status?.globalAuthorization)
-  paintSwitch('global-scripts', status?.globalScriptExecution)
-  $('access').disabled = busy || !status?.origin
+  paintSwitch('full-access', status?.fullAccess)
+  paintSwitch('global-access', fullAccess || status?.globalAuthorization, fullAccess)
+  paintSwitch('global-scripts', fullAccess || status?.globalScriptExecution, fullAccess)
+  $('access').disabled = busy || fullAccess || !status?.origin
   $('access').textContent = status?.authorized ? '撤销当前标签页授权' : '授权当前标签页'
-  $('scripts').disabled = busy || !status?.authorized
+  $('scripts').disabled = busy || fullAccess || !status?.authorized
   $('scripts').textContent = status?.eval ? '禁用本页脚本执行' : '允许本页执行脚本'
   $('reconnect').disabled = busy
   $('hint').textContent = status?.error || status?.lastError || (status?.eval
@@ -69,6 +70,7 @@ async function update(type, extra = {}) {
 }
 
 $('reconnect').addEventListener('click', () => void update('hb-reconnect'))
+$('full-access').addEventListener('click', () => void update('hb-full-access', { enabled: !state?.fullAccess }))
 $('global-access').addEventListener('click', () => void update('hb-global-authorization', { enabled: !state?.globalAuthorization }))
 $('global-scripts').addEventListener('click', () => void update('hb-global-script-execution', { enabled: !state?.globalScriptExecution }))
 $('access').addEventListener('click', () => void update(state?.authorized ? 'hb-revoke' : 'hb-grant'))

@@ -23,7 +23,7 @@
       border: 1px solid #33303d; border-radius: 7px;
       background: #221f2a; color: #ece8f2; font: inherit; cursor: pointer;
     }
-    button:hover { background: #2a2634; }
+    button:enabled:hover { background: #2a2634; }
     button:disabled { opacity: .55; cursor: default; }
     .switch { display: flex; justify-content: space-between; align-items: center; }
     .switch-state { color: #a9a4b8; font-size: 11px; }
@@ -38,8 +38,12 @@
   <div class="sub" id="origin">当前页面</div>
 
   <div class="row"><span class="k">DSH 连接</span><span id="conn"><span class="dot off"></span>未连接</span></div>
-  <div class="row"><span class="k">已授权标签页</span><span id="tabs">0</span></div>
   <div class="row"><span class="k">版本</span><span id="ver">—</span></div>
+
+  <button id="full-access" class="switch" role="switch" aria-checked="false" aria-describedby="full-access-note" disabled>
+    <span>完全访问</span><span id="full-access-state" class="switch-state" aria-hidden="true">关闭</span>
+  </button>
+  <div class="switch-note" id="full-access-note">允许 DSH 读取、操作网页并执行脚本，其他权限设置暂时锁定。</div>
 
   <button id="global-access" class="switch" role="switch" aria-checked="false" aria-describedby="global-note" disabled>
     <span>全局授权</span><span id="global-access-state" class="switch-state" aria-hidden="true">关闭</span>
